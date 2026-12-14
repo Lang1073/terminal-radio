@@ -44,7 +44,10 @@
 
 ## 下载
 
-到 [Releases](../../releases) 下载 `终端电台.zip`（约 78MB），解压后双击 `终端电台.exe`。
+- 直接下载：**[terminal-radio-v1.0.1.zip](https://github.com/Lang1073/terminal-radio/releases/latest/download/terminal-radio-v1.0.1.zip)**（78.29 MB）
+- 或到 [Releases](../../releases) 页面挑版本
+
+解压后双击 `终端电台.exe`。
 
 - 绿色版，不写注册表、不需要安装 Python
 - 首次打开用网易云 App 扫码登录自己的账号
