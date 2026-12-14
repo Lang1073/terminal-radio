@@ -17,7 +17,7 @@ import pygame
 from .config import IW, IH, W, CH, CW, FADERS, DIALOG
 from .eq import EQ10
 from .lyrics import Lyrics
-from .paths import CACHE, ERR_LOG, build_stamp
+from .paths import OUT, CACHE, ERR_LOG, build_stamp
 from .player import Player
 from .queue_mgr import Queue, Prefetcher
 from .state import State
@@ -99,7 +99,9 @@ class App:
         self.error_until = 0.0     # 错误行显示到什么时候
         self.lyric_offset = float(self.state.lyric_offset or 0.0)
         self.cache_keep = int(self.state.cache_keep or 8)
-        self._moving = None        # Alt+拖动窗口时的起点
+        self._moving = None        # 按住标题栏/Alt 拖动时的起点
+        self._resizing = None      # 拖边缘改尺寸时的起点
+        self._cursor_kind = None   # 当前边缘光标种类（避免每帧重复设置）
         self._update_checked = False
         self.busy = None          # 加载提示文字
         self._busy_span = None    # 上一次提示占用的列范围（用于擦除）
@@ -451,12 +453,131 @@ class App:
         except Exception:
             pass
 
+    def take_screenshot(self):
+        """F2：把当前画面存成 PNG（铺满模式走的是 DWM direct-flip，
+        第三方截屏工具可能抓不到，所以留一个自己的）"""
+        try:
+            from .paths import OUT
+            os.makedirs(OUT, exist_ok=True)
+            name = time.strftime("shot_%Y%m%d_%H%M%S.png")
+            path = os.path.join(OUT, name)
+            ok = self.win.shot(path, self.buf, *self._shader_params())
+            self.notify(f"截图已存 out/{name}" if ok else "截图失败", 3)
+        except Exception:
+            self.log_exc()
+
+    def _after_window_change(self):
+        """窗口重建后让当前页面重新挂输入法（铺满后输入法候选窗不见了就是这个）"""
+        try:
+            page = self.current
+            if page is not None:
+                page.on_window_change()
+        except Exception:
+            pass
+
     def grab_title_bar(self):
         """点窗口上沿 = 抓标题栏：铺满先切小窗，然后立刻跟着鼠标拖"""
         if not self.win.small:
             self.win.toggle_window()
             self.notify("小窗模式 · 拖动标题栏移动窗口", 1.5)
+            self._after_window_change()
         self.start_window_move()
+
+    # ---------------- 小窗边缘改尺寸 ----------------
+    RESIZE_EDGE = 10          # 边缘抓取宽度（像素）
+    RESIZE_MIN = (480, 320)   # 最小尺寸，再小界面就装不下了
+
+    def edge_at(self, wx, wy):
+        """小窗模式下鼠标在窗口哪个边缘/角（n s e w 组合），不在边缘返回 None"""
+        w, h = self.win.win_w, self.win.win_h
+        e = self.RESIZE_EDGE
+        left, right = wx <= e, wx >= w - e
+        top, bottom = wy <= e, wy >= h - e
+        if bottom and right:
+            return "se"
+        if bottom and left:
+            return "sw"
+        if top and right:
+            return "ne"
+        if top and left:
+            return "nw"
+        if right:
+            return "e"
+        if left:
+            return "w"
+        if bottom:
+            return "s"
+        if top:
+            return "n"
+        return None
+
+    def start_resize(self, edge):
+        try:
+            cx, cy, l, t, hwnd = self._cursor_and_rect()
+            self._resizing = (edge, cx, cy, l, t,
+                              self.win.win_w, self.win.win_h, hwnd)
+        except Exception:
+            self._resizing = None
+
+    def drag_resize(self):
+        if not self._resizing:
+            return
+        if not pygame.mouse.get_pressed()[0]:
+            self._resizing = None
+            self.win._paint_black()
+            return
+        edge, cx0, cy0, l0, t0, w0, h0, _hwnd = self._resizing
+        try:
+            import ctypes
+            cx, cy, _l, _t, hwnd = self._cursor_and_rect()
+            dx, dy = cx - cx0, cy - cy0
+            l, t, w, h = l0, t0, w0, h0
+            if "e" in edge:
+                w = w0 + dx
+            if "w" in edge:
+                w, l = w0 - dx, l0 + dx
+            if "s" in edge:
+                h = h0 + dy
+            if "n" in edge:
+                h, t = h0 - dy, t0 + dy
+            mw, mh = self.RESIZE_MIN
+            if w < mw:
+                if "w" in edge:
+                    l = l0 + (w0 - mw)
+                w = mw
+            if h < mh:
+                if "n" in edge:
+                    t = t0 + (h0 - mh)
+                h = mh
+            # 位置用 SetWindowPos（只挪不动尺寸），尺寸走 SDL 的 set_mode，
+            # 否则外壳变了 GL 画布不变，画面会错位留残影
+            if (l, t) != (l0, t0):
+                ctypes.windll.user32.SetWindowPos(hwnd, 0, l, t, 0, 0,
+                                                  0x0001 | 0x0004)
+            self.win.resize_to(w, h)
+        except Exception:
+            self._resizing = None
+
+    def _update_resize_cursor(self, pos):
+        """鼠标靠到小窗边缘时换成对应的缩放光标"""
+        edge = self.edge_at(*pos) if self.win.small else None
+        if edge == self._cursor_kind:
+            return
+        self._cursor_kind = edge
+        try:
+            kinds = {
+                "nw": pygame.SYSTEM_CURSOR_SIZENWSE,
+                "se": pygame.SYSTEM_CURSOR_SIZENWSE,
+                "ne": pygame.SYSTEM_CURSOR_SIZENESW,
+                "sw": pygame.SYSTEM_CURSOR_SIZENESW,
+                "n": pygame.SYSTEM_CURSOR_SIZENS,
+                "s": pygame.SYSTEM_CURSOR_SIZENS,
+                "e": pygame.SYSTEM_CURSOR_SIZEWE,
+                "w": pygame.SYSTEM_CURSOR_SIZEWE,
+            }
+            pygame.mouse.set_cursor(kinds.get(edge, pygame.SYSTEM_CURSOR_ARROW))
+        except Exception:
+            pass
 
     # ---------------- 恢复上次播放 ----------------
     def resume_item(self, item):
@@ -541,25 +662,47 @@ class App:
     def is_liked(self, song):
         return bool(song) and song.get("id") in self.liked
 
+    def log_like(self, sid, on, stage):
+        """收藏按钮的排查日志（out/like.log）——点不动时靠它判断是没点到还是接口失败"""
+        try:
+            with open(os.path.join(OUT, "like.log"), "a", encoding="utf-8") as fh:
+                fh.write("%s sid=%s like=%s %s\n" % (
+                    time.strftime("%m-%d %H:%M:%S"), sid, on, stage))
+        except Exception:
+            pass
+
     def toggle_like(self, song):
         if not song:
+            self.notify("没有正在播放的歌", 2)
             return
         sid = song.get("id")
+        on = sid not in self.liked
+        # 先本地翻转：界面立刻有反馈，接口失败再翻回来
+        if on:
+            self.liked.add(sid)
+        else:
+            self.liked.discard(sid)
+        self.notify("已收藏 ♥" if on else "已取消收藏", 1.6)
+        self.log_like(sid, on, "click")
 
         def worker():
             try:
                 from .ncm import like
-                on = sid not in self.liked
-                if like(sid, on):
+                ok = like(sid, on)
+                self.log_like(sid, on, "ok" if ok else "fail")
+                if not ok:
                     if on:
-                        self.liked.add(sid)
-                    else:
                         self.liked.discard(sid)
-                    self.notify("已收藏 ♥" if on else "已取消收藏", 2)
-                else:
-                    self.notify("收藏失败", 2)
+                    else:
+                        self.liked.add(sid)
+                    self.notify("收藏失败（网络或接口），已恢复原状态", 3)
             except Exception:
                 self.log_exc()
+                if on:
+                    self.liked.discard(sid)
+                else:
+                    self.liked.add(sid)
+                self.notify("收藏出错，详见 out/err.log", 3)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -649,6 +792,7 @@ class App:
                     if e.type == pygame.KEYDOWN and e.key == pygame.K_F11:
                         mode = self.win.toggle_window()
                         self.notify(f"窗口：{mode}", 1.2)
+                        self._after_window_change()
                         continue
                     if self.confirm_exit:
                         # 弹窗期间只吃输入，但鼠标位置必须继续跟踪，
@@ -681,10 +825,28 @@ class App:
                         if in_rect(mp[0], mp[1], BTN_WIN):
                             mode = self.win.toggle_window()
                             self.notify(f"窗口：{mode}", 1.2)
+                            self._after_window_change()
+                            continue
+                        # 小窗模式下先看是不是在抓边缘（改尺寸）
+                        edge = self.edge_at(*e.pos) if self.win.small else None
+                        if edge:
+                            self.start_resize(edge)
                             continue
                         if in_rect(mp[0], mp[1], TITLE_BAR):
                             self.grab_title_bar()
                             continue
+                    # 改尺寸中：跟着鼠标走
+                    if e.type == pygame.MOUSEMOTION and self._resizing:
+                        self.drag_resize()
+                        self.mouse = mp
+                        continue
+                    if (e.type == pygame.MOUSEBUTTONUP and e.button == 1
+                            and self._resizing):
+                        self._resizing = None
+                        continue
+                    # 小窗边缘：换缩放光标
+                    if e.type == pygame.MOUSEMOTION:
+                        self._update_resize_cursor(e.pos)
                     # 拖动中：鼠标移动就跟手，松开就结束
                     if e.type == pygame.MOUSEMOTION and self._moving:
                         self.drag_window()
@@ -704,6 +866,9 @@ class App:
                     if e.type in (pygame.WINDOWFOCUSLOST,):
                         continue
                     if e.type == pygame.KEYDOWN:
+                        if e.key == pygame.K_F2:
+                            self.take_screenshot()
+                            continue
                         if e.key == pygame.K_F3:
                             self.show_debug = not self.show_debug
                             continue

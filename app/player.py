@@ -50,6 +50,133 @@ class Player:
         self.width = 1.0      # 声场宽度 0=单声道 1=原始
         self.balance = 0.5    # 平衡 0=全左 0.5=居中 1=全右
         self.eq = None        # 十段均衡器（app 里注入）
+        # 拖磁带时的「倒带」音效（彩蛋）：程序合成，不占安装包体积
+        self._fx = None       # (n,2) float32 循环缓冲
+        self._fx_on = False   # 是否正在拖动磁带
+        self._fx_gain = 0.0   # 当前音量（做淡入淡出，避免咔哒）
+        self._fx_pos = 0
+        self._fx_rate = 1.0   # 播放倍率（拖得越快音调越高）
+        self._mute = False    # 拖磁带时静音音乐，只留效果声
+
+    # ---------- 磁带拖动音效 ----------
+    def set_tape_fx(self, on, rate=1.0):
+        """拖动磁带时打开/关闭倒带音效（只有拖动才会有）
+
+        rate：播放倍率，拖得越快音调越高，像真的在快卷
+        """
+        self._fx_on = bool(on)
+        self._fx_rate = max(0.6, min(3.0, float(rate or 1.0)))
+        if on and self._fx is None:
+            # 质地预设：默认 B（厚重），可用环境变量换 RADIO_TAPE_FX=A / C
+            self._make_fx(os.environ.get("RADIO_TAPE_FX", "B"))
+
+    def set_mute(self, on):
+        """拖磁带时把音乐静音（否则会听到快速刷音频的怪声）"""
+        self._mute = bool(on)
+
+    # 三种质感预设（A 平衡 / B 厚重 / C 机械），方便用耳朵挑
+    FX_PROFILES = {
+        "A": dict(whine=0.34, clat=0.26, body=0.55, air=0.60,
+                  sat=1.9, gain=0.62, scrub=0.20, lp=0.0),
+        "B": dict(whine=0.24, clat=0.30, body=1.05, air=0.75,
+                  sat=2.8, gain=0.72, scrub=0.26, lp=0.45),
+        "C": dict(whine=0.20, clat=0.66, body=0.42, air=0.32,
+                  sat=2.2, gain=0.66, scrub=0.18, lp=0.25),
+    }
+
+    def _make_fx(self, profile="B"):
+        """合成倒带的「机械层」：电机啸叫 + 齿轮颤响 + 箱体低鸣 + 气流
+
+        真正像倒带的主体声音是「磁带内容被高速卷过」——那部分在 _mix_fx 里
+        直接从歌曲缓冲高速取样得到，所以这里只做机械噪声和"箱体"厚度。
+        """
+        prof = self.FX_PROFILES.get(profile, self.FX_PROFILES["B"])
+        self._fx_prof = prof
+        sr = int(self.sr or 44100)
+        t = np.arange(sr) / float(sr)
+        rng = np.random.default_rng(11)
+
+        # ① 电机啸叫：2.2k → 4.2k 扫频，叠加 13Hz 颤音和 20Hz 抖动
+        f = 2200.0 + 2000.0 * t + 120.0 * np.sin(2 * np.pi * 13.0 * t)
+        ph = 2 * np.pi * np.cumsum(f) / sr
+        whine = np.sin(ph).astype(np.float32) * (
+            0.55 + 0.45 * np.sin(2 * np.pi * 20.0 * t))
+
+        # ② 齿轮颤响：每 0.035 秒一个极短的「哒」，音量随机
+        clat = np.zeros(sr, np.float32)
+        step = max(1, int(sr * 0.035))
+        nlen = max(1, int(sr * 0.003))
+        tk = np.linspace(0.0, 1.0, nlen, dtype=np.float32)
+        click = (np.sin(2 * np.pi * 3200.0 * tk) * np.exp(-tk * 8.0)).astype(np.float32)
+        for k in range(0, sr - nlen, step):
+            clat[k:k + nlen] += click * (0.4 + 0.6 * rng.random())
+
+        # ③ 箱体低鸣：底盘/机壳共鸣（88Hz + 132Hz + 176Hz），随转动起伏
+        body = ((0.62 * np.sin(2 * np.pi * 88.0 * t)
+                 + 0.32 * np.sin(2 * np.pi * 132.0 * t)
+                 + 0.16 * np.sin(2 * np.pi * 176.0 * t))
+                * (0.55 + 0.45 * np.sin(2 * np.pi * 9.0 * t))).astype(np.float32)
+
+        # ④ 气流/走带摩擦：中频带通噪声（~320Hz），14Hz 起伏，给"厚度"
+        noise = rng.standard_normal(sr).astype(np.float32)
+        spec = np.fft.rfft(noise)
+        fr = np.fft.rfftfreq(sr, 1.0 / sr)
+        mask = np.exp(-0.5 * ((np.log(fr + 1.0) - np.log(320.0)) / 0.55) ** 2)
+        air = np.fft.irfft(spec * mask, n=sr).astype(np.float32)
+        air /= (np.abs(air).max() + 1e-6)
+        air *= (0.5 + 0.5 * np.sin(2 * np.pi * 14.0 * t)).astype(np.float32)
+
+        sig = (whine * prof["whine"] + clat * prof["clat"]
+               + body * prof["body"] + air * prof["air"])
+        # 早期反射（25ms）：听起来像在机壳里有空间，不会"浮在表面"
+        refl = int(sr * 0.025)
+        sig = sig + 0.28 * np.roll(sig, refl)
+        sig *= 0.5 / (np.abs(sig).max() + 1e-6)
+        self._fx = np.stack([sig, sig], axis=1).astype(np.float32)
+        self._fx_pos = 0
+        self._fx_src = 0
+        self._fx_lp = 0.0
+
+    def _mix_fx(self, outdata, frames):
+        target = 1.0 if self._fx_on else 0.0
+        if self._fx is None or (self._fx_gain < 1e-3 and target == 0.0):
+            return
+        self._fx_gain += (target - self._fx_gain) * 0.25   # 约 4 块淡入淡出
+        n = min(frames, len(outdata))
+        g = self._fx_gain
+        prof = getattr(self, "_fx_prof", self.FX_PROFILES["B"])
+
+        mix = np.zeros((n, 2), np.float32)
+        # ① 磁带内容高速卷过（倒带的主体：歌曲被 12 倍速播放）
+        buf = self.buf
+        if buf is not None and len(buf) > 64:
+            sp = 12.0 * self._fx_rate
+            src = getattr(self, "_fx_src", 0)
+            idx = (src + np.arange(n) * sp).astype(np.int64) % len(buf)
+            scr = buf[idx]
+            if prof["lp"]:      # 给高速磁带加一点低通，去掉过分的"脆"
+                a = float(prof["lp"])
+                st = getattr(self, "_fx_lp", 0.0)
+                out = np.empty_like(scr)
+                for i in range(n):          # 一阶低通（每块 1024 次，开销可以接受）
+                    st += a * (float(scr[i, 0]) - st)
+                    out[i, 0] = st
+                out[:, 1] = out[:, 0]
+                scr = out
+                self._fx_lp = st
+            mix += scr * prof["scrub"]
+            self._fx_src = int((src + n * sp) % len(buf))
+
+        # ② 机械层：啸叫 + 齿轮 + 箱体 + 气流
+        fx = self._fx
+        len_fx = len(fx)
+        idx2 = (self._fx_pos + np.arange(n) * self._fx_rate).astype(np.int64) % len_fx
+        mix += fx[idx2] * prof["gain"]
+        self._fx_pos = int((self._fx_pos + n * self._fx_rate) % len_fx)
+
+        # ③ 轻微饱和：把高频和低频"粘"在一起，听起来更实、不飘
+        mix = np.tanh(mix * prof["sat"]) * 0.85
+        outdata[:n] += mix * g
 
     # ---------- 装载 ----------
     def load_file(self, path):
@@ -86,40 +213,43 @@ class Player:
     # ---------- 回调 ----------
     def _cb(self, outdata, frames, time_info, status):
         with self.lock:
-            if not self.playing or self.buf is None:
-                outdata[:] = 0
-                return
-            i = int(self.pos)
-            j = min(i + frames, len(self.buf))
-            n = max(0, j - i)
-            if n:
-                # 音量逐块线性渐变，避免突变爆音
-                cur = self._vol
-                tgt = self.volume
-                ramp = np.linspace(cur, tgt, n, dtype=np.float32)
-                self._vol = tgt
-                seg = self.buf[i:j]
-                # 均衡器：只看整块的 1024 样本（分块滤波要求定长）
-                if self.eq is not None and n == 1024:
-                    seg = self.eq.process(seg)
-                seg = seg * ramp[:, None]
-                # 跳转后的淡入
-                if self._fade > 0:
-                    f = min(self._fade, n)
-                    seg[:f] *= np.linspace(0.0, 1.0, f, dtype=np.float32)[:, None]
-                    self._fade -= f
-                if self.width < 0.999:
-                    mid = (seg[:, 0] + seg[:, 1]) * 0.5
-                    side = (seg[:, 0] - seg[:, 1]) * 0.5 * self.width
-                    seg = np.stack([mid + side, mid - side], axis=1)
-                if abs(self.balance - 0.5) > 0.005:
-                    gL = min(1.0, 2.0 * (1.0 - self.balance))
-                    gR = min(1.0, 2.0 * self.balance)
-                    seg = seg * np.array([gL, gR], np.float32)
-                outdata[:n] = seg
-            if n < frames:
-                outdata[n:] = 0
-            self.pos = j
+            outdata[:] = 0
+            finished = False
+            if self.playing and self.buf is not None and not self._mute:
+                i = int(self.pos)
+                j = min(i + frames, len(self.buf))
+                n = max(0, j - i)
+                if n:
+                    # 音量逐块线性渐变，避免突变爆音
+                    cur = self._vol
+                    tgt = self.volume
+                    ramp = np.linspace(cur, tgt, n, dtype=np.float32)
+                    self._vol = tgt
+                    seg = self.buf[i:j]
+                    # 均衡器：只看整块的 1024 样本（分块滤波要求定长）
+                    if self.eq is not None and n == 1024:
+                        seg = self.eq.process(seg)
+                    seg = seg * ramp[:, None]
+                    # 跳转后的淡入
+                    if self._fade > 0:
+                        f = min(self._fade, n)
+                        seg[:f] *= np.linspace(0.0, 1.0, f, dtype=np.float32)[:, None]
+                        self._fade -= f
+                    if self.width < 0.999:
+                        mid = (seg[:, 0] + seg[:, 1]) * 0.5
+                        side = (seg[:, 0] - seg[:, 1]) * 0.5 * self.width
+                        seg = np.stack([mid + side, mid - side], axis=1)
+                    if abs(self.balance - 0.5) > 0.005:
+                        gL = min(1.0, 2.0 * (1.0 - self.balance))
+                        gR = min(1.0, 2.0 * self.balance)
+                        seg = seg * np.array([gL, gR], np.float32)
+                    outdata[:n] = seg
+                self.pos = j
+                finished = self.pos >= len(self.buf) - 1
+                if finished:
+                    self.playing = False
+            # 拖磁带的倒带音效：叠在音乐上，暂停时也能响
+            self._mix_fx(outdata, frames)
             # 写环形缓冲（给可视化用）
             block = outdata[:frames]
             idx = self.widx
@@ -132,9 +262,6 @@ class Player:
                 self.ring[:end - self.RING] = block[cut:]
             self.widx = end % self.RING
             self.total_written += frames
-            finished = self.pos >= len(self.buf) - 1
-            if finished:
-                self.playing = False
         if finished and self.on_finish:
             threading.Thread(target=self.on_finish, daemon=True).start()
 

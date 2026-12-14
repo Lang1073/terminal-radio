@@ -1,0 +1,16 @@
+﻿# 开发环境
+.venv/
+__pycache__/
+*.pyc
+
+# 打包产物
+_pkg/
+build/
+dist/
+
+# 运行时 / 依赖（体积大，不放仓库）
+node_modules/
+out/
+.cookie
+music/*.mp3
+music/*.flac

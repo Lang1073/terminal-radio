@@ -11,11 +11,11 @@ from ..ui import widgets
 from .base import Page
 
 COVER_CACHE = 40
-COVER_BOX = (5, 2, 25, 42)      # 行, 列, 行, 列（20 行 × 40 列 = 640×640）
-TITLE_ROW = 26
-ARTIST_ROW = 27
-ALBUM_ROW = 28
-EXTRA_ROW = 30
+COVER_BOX = (7, 2, 27, 42)      # 行, 列, 行, 列（20 行 × 40 列 = 640×640）
+TITLE_ROW = 28
+ARTIST_ROW = 29
+ALBUM_ROW = 30
+EXTRA_ROW = 32
 ZOOM_PX = 1024                  # 放大展示的边长（原尺寸）
 
 
@@ -29,6 +29,9 @@ class ListPage(Page):
         self.covers = CoverCache(size=COVER_CACHE)
         self.artists = []       # 搜索命中的歌手（最多 3 个）
         self.pick = False       # 心动模式的选种子模式
+        self.input_mode = False  # 页内搜索框是否展开
+        self.query = ""
+        self.composing = ""
         self.hover = None       # 鼠标悬停的歌曲在 tracks 里的下标
         self.zoom = False       # 封面放大展示
         self._click = (-1, 0.0)  # 上次点击（行, 时间）用于识别双击
@@ -43,6 +46,8 @@ class ListPage(Page):
 
     def enter(self, **kwargs):
         self.pick = bool(kwargs.get("pick"))
+        self.input_mode = False
+        self.composing = ""
         artists = kwargs.get("artists")
         if artists is None:
             single = kwargs.get("artist")
@@ -54,9 +59,62 @@ class ListPage(Page):
             self.zoom = False
             self.history = []
             self.album_id = kwargs.get("album_id")
+            self._refresh_context()
         self.hover = None
 
     # ---------------- 行模型 ----------------
+    def _refresh_context(self):
+        """判断这页是「全网搜索结果」还是「一个歌单/专辑/歌手列表」
+
+        搜索结果的列表再搜就是搜全网；歌单里的列表再搜只在本列表里过滤。
+        """
+        app = self.app
+        self.local_filter = not bool(getattr(app, "search_kw", ""))
+        self.base_tracks = list(app.tracks or []) if self.local_filter else None
+        self.base_title = app.track_name
+
+    def _filter_local(self, kw):
+        """在本地列表里按 歌名/歌手/专辑 过滤（不联网）"""
+        app = self.app
+        kw = (kw or "").strip()
+        self._close_input()
+        base = self.base_tracks or []
+        if not kw:
+            app.tracks = list(base)
+            app.track_name = self.base_title
+            self.sel = 0
+            self.start = 0
+            self.hover_row = None
+            app.notify("已恢复整个列表", 1.8)
+            return
+        q = kw.lower()
+        hits = [s for s in base
+                if q in (s.get("name") or "").lower()
+                or q in (s.get("artist") or "").lower()
+                or q in (s.get("album") or "").lower()]
+        app.tracks = hits
+        app.track_name = f"{self.base_title} · {kw}"
+        self.sel = 0
+        self.start = 0
+        self.zoom = False
+        self.hover_row = None
+        app.notify(f"本列表匹配 {len(hits)} 首" if hits
+                   else f"本列表里没有「{kw}」", 2.5)
+
+    def _row_frame(self, buf, r):
+        """给悬停的整行套一个细线方框（像素级画，不占字符格、不碰文字）
+
+        列表里「歌名 / 歌手 / 时长」隔得远，只有个小箭头容易看串行，
+        所以整行框起来，一眼就能对上。
+        """
+        y0, y1 = r * CH + 2, (r + 1) * CH - 2
+        x0, x1 = (LIST_COLS - 3) * CW + 8, 157 * CW
+        v = 64
+        buf[y0:y0 + 2, x0:x1] = v          # 上
+        buf[y1 - 2:y1, x0:x1] = v          # 下
+        buf[y0:y1, x0:x0 + 2] = v          # 左
+        buf[y0:y1, x1 - 2:x1] = v          # 右
+
     def _disp(self):
         """显示行：('hdr', 文字) / ('artist', 歌手) / ('song', 曲目下标) / ('more', 剩余数)"""
         rows = []
@@ -122,7 +180,10 @@ class ListPage(Page):
         from ..ui import widgets
         widgets.text_btn(buf, f, 1, 14, "[<< 磁带架]",
                          hot=self.hot(14 * CW, 1 * CH, 26 * CW, 2 * CH - 1))
-        f.put(buf, 1, 30, app.track_name[:16], "M")
+        if self.input_mode:
+            self._draw_search_input(buf, f)
+        else:
+            self._draw_search_bar(buf, f)
         f.put(buf, 1, 100, f"共 {len(tracks)} 首", "F")
         if tracks:
             idx = self._song_index_of_sel()
@@ -200,7 +261,7 @@ class ListPage(Page):
 
         # 右侧列表
         if not disp:
-            f.put(buf, 24, LIST_COLS, "没有曲目", "M")
+            f.put(buf, LIST_TOP + 4, LIST_COLS, "没有曲目", "M")
             return
 
         total = len(disp)
@@ -216,6 +277,10 @@ class ListPage(Page):
             if kind == "hdr":
                 f.put(buf, r, LIST_COLS - 2, "── " + val + " ──────────────", "F")
                 continue
+
+            # 鼠标停在这行：整行套个细线框，免得看串行
+            if di == self.hover_row and not on:
+                self._row_frame(buf, r)
 
             if kind == "more":
                 hov = (self.hover_row == di and not on)
@@ -270,7 +335,7 @@ class ListPage(Page):
                 f.put(buf, r, LIST_COLS + 104, "♥", "M")
 
         f.hline(buf, 45, 1, W - 2, "D")
-        f.put(buf, 46, 2, "方向键/滚轮 选择   双击/回车 播放   A 歌手   D 专辑   "
+        f.put(buf, 46, 2, "方向键/滚轮 选择   双击/回车 播放   / 再搜一次   A 歌手   D 专辑   "
                           "F 收藏   N 下一页   ESC 返回", "F")
 
         # 封面放大展示
@@ -319,6 +384,16 @@ class ListPage(Page):
 
     # ---------------- 交互 ----------------
     def handle_key(self, k):
+        if self.input_mode:
+            if k == pygame.K_ESCAPE:
+                self._close_input()
+            elif k in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                self._start_search(self.query)
+            elif k == pygame.K_BACKSPACE:
+                self.query = self.query[:-1]
+            elif k == pygame.K_s and (pygame.key.get_mods() & pygame.KMOD_CTRL):
+                self._close_input()
+            return True
         if self.picker:
             if k == pygame.K_DOWN:
                 self.picker_sel = min(len(self.picker) - 1, self.picker_sel + 1)
@@ -359,11 +434,26 @@ class ListPage(Page):
             self._load_more()
         elif k == pygame.K_f:
             self.app.toggle_like(self._detail_song())
+        elif k == pygame.K_SLASH:          # 就在本页再搜一次
+            self._open_input()
         elif k in (pygame.K_RETURN, pygame.K_SPACE):
             self._activate(self.sel)
         else:
             return False
         return True
+
+    def handle_text(self, text):
+        if self.input_mode and text:
+            self.query = (self.query + text)[:40]
+            self.composing = ""
+            return True
+        return False
+
+    def handle_editing(self, text):
+        if self.input_mode:
+            self.composing = text or ""
+            return True
+        return False
 
     def handle_wheel(self, dy):
         if not self._disp():
@@ -394,6 +484,14 @@ class ListPage(Page):
 
     def handle_mouse_down(self, mx, my):
         from ..ui.widgets import hit_rect
+        # 常驻搜索栏：点框里就聚焦输入
+        r0, c0, r1, c1 = self.SEARCH_BOX
+        if (c0 * CW <= mx <= c1 * CW and r0 * CH <= my <= r1 * CH + CH):
+            if not self.input_mode:
+                self._open_input()
+            return True
+        if self.input_mode:
+            self._close_input()
         if self.picker:
             # 点哪一行就选哪个歌手，点外面等于取消
             r0, c0, c1 = 18, 62, 102
@@ -602,6 +700,7 @@ class ListPage(Page):
         self.start = 0
         self.preview = None
         self.hover_row = None
+        self._refresh_context()
 
     # ---------------- 搜索翻页 ----------------
     def _load_more(self):
@@ -651,6 +750,115 @@ class ListPage(Page):
         self.start = 0
         self.hover = None
         self.preview = None
+        self._refresh_context()
+
+    # ---------------- 页内搜索（和主界面同一个位置/尺寸） ----------------
+    SEARCH_BOX = (3, 58, 5, 156)     # r0, c0, r1, c1（常驻）
+
+    def _open_input(self):
+        app = self.app
+        self.input_mode = True
+        self.query = ""
+        self.composing = ""
+        self.ime_focus(self.SEARCH_BOX)     # 打开输入法 + 把候选窗摆到框下面
+
+    def _close_input(self):
+        self.input_mode = False
+        self.composing = ""
+        self.app.set_ime(False)
+
+    def on_window_change(self):
+        """切了铺满/小窗之后窗口是新的，输入法要重新挂上"""
+        if self.input_mode:
+            self.ime_focus(self.SEARCH_BOX)
+
+    def _draw_search_bar(self, buf, f):
+        """常驻搜索栏：外观和主界面那个一致"""
+        r0, c0, r1, c1 = self.SEARCH_BOX
+        hot = self.hot(c0 * CW, r0 * CH, c1 * CW, (r1 + 1) * CH - 1)
+        f.box(buf, r0, c0, r1, c1, "B" if hot else "M")
+        f.put(buf, r0 + 1, c0 + 2, "搜索", "F")
+        cur = (self.app.search_kw or "").strip()
+        if cur:
+            f.put(buf, r0 + 1, c0 + 7, self.fit(cur, c1 - c0 - 20), "M")
+        elif getattr(self, "local_filter", False):
+            # 在歌单/专辑/歌手列表里：只过滤本列表，提示写清楚
+            f.put(buf, r0 + 1, c0 + 7, "在列表里搜 歌名/歌手/专辑", "F")
+        else:
+            f.put(buf, r0 + 1, c0 + 7, "输入歌名，回车搜索全网", "F")
+        if getattr(self, "local_filter", False):
+            f.put(buf, r0 + 1, c1 - 8, "本列表", "D")
+
+    def _draw_search_input(self, buf, f):
+        import time
+        r0, c0, r1, c1 = self.SEARCH_BOX
+        f.box(buf, r0, c0, r1, c1, "B")
+        f.put(buf, r0 + 1, c0 + 2, "搜索", "F")
+        shown = (self.query + self.composing)[-(c1 - c0 - 12):]
+        end_c = c0 + 7
+        if shown:
+            f.put(buf, r0 + 1, c0 + 7, shown, "B")
+            end_c = c0 + 7 + f.text_width(shown)
+        if int(time.time() * 2) % 2 == 0:
+            f.put(buf, r0 + 1, end_c, "▌", "B")
+
+    def _start_search(self, kw):
+        """在当前页发起搜索：
+        - 这页是歌单/专辑/歌手列表 → 只在本列表里过滤（不联网）
+        - 这页本身就是全网搜索结果 → 重新搜全网
+        """
+        import threading
+        app = self.app
+        kw = (kw or "").strip()
+        if not kw:
+            # 空词 = 恢复整个列表
+            if self.local_filter:
+                self._filter_local("")
+            else:
+                self._close_input()
+            return
+        if self.local_filter and self.base_tracks is not None:
+            self._filter_local(kw)
+            return
+        if app.busy:
+            app.notify("上一个操作还没结束", 2)
+            return
+        self._close_input()
+        app.busy = f"搜索「{kw}」…"
+
+        def worker():
+            try:
+                from ..ncm import search
+                songs, artists, total = search(kw, 40, 0)
+                if not songs:
+                    app.notify(f"没找到「{kw}」", 3)
+                    return
+
+                def done():
+                    app.tracks = songs
+                    app.track_name = f"搜索 {kw}"
+                    app.search_kw = kw
+                    app.search_offset = len(songs)
+                    app.search_total = total or len(songs)
+                    app.search_artists = artists or []
+                    app.playlist_id = None
+                    self.artists = list(artists or [])[:3]
+                    self.sel = 0
+                    self.start = 0
+                    self.zoom = False
+                    self.history = []
+                    self.album_id = None
+                    self.hover_row = None
+                    app.notify(f"「{kw}」{len(songs)} 首", 2)
+
+                app.post(done)
+            except Exception:
+                app.log_exc()
+                app.notify("搜索失败", 3)
+            finally:
+                app.busy = None
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _play(self, idx):
         from ..queue_mgr import Queue

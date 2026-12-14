@@ -38,8 +38,8 @@ FADER_TOP, FADER_BOT = 38, 45
 
 # ---------- 选歌页 ----------
 LIST_COLS = 48
-LIST_TOP = 4
-LIST_ROWS = 40
+LIST_TOP = 8
+LIST_ROWS = 36
 
 # ---------- 歌单架 ----------
 RACK_COLS, RACK_ROWS = 3, 2

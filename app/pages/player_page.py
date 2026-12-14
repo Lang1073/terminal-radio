@@ -26,6 +26,7 @@ EQ_RECT = (72 * CW, 1 * CH, 81 * CW, 2 * CH - 1)
 WV_RECT = (38 * CW, 3 * CH, 46 * CW, 4 * CH - 1)
 # 均衡器面板右上角的关闭叉（行 11，列 136~140）
 EQ_CLOSE_RECT = (136 * CW, 11 * CH, 141 * CW, 12 * CH - 1)
+FAV_RECT = (139 * CW, 3 * CH, 150 * CW, 4 * CH - 1)     # 顶栏「♡ 收藏」
 
 
 class WaveView:
@@ -102,6 +103,9 @@ class WaveView:
 
 class PlayerPage(Page):
     name = "player"
+
+    LYRIC_COL0 = 113
+    LYRIC_COLS = 155 - 113 + 1      # 到右边框内侧，43 格（中文 21 字）
 
     def __init__(self, app):
         super().__init__(app)
@@ -212,8 +216,10 @@ class PlayerPage(Page):
         side = "A" if (dur <= 0 or p.position() < dur / 2) else "B"
         f.put(buf, 3, 150, side + " 面", "M")
         liked = app.is_liked(app.song)
-        fav_hot = self.hot(139 * CW, 3 * CH, 150 * CW, 4 * CH - 1)
-        widgets.text_btn(buf, f, 3, 139, "♥ 已收藏" if liked else "♡ 收藏",
+        fav_hot = self.hot(*FAV_RECT)
+        # ♡ (U+2661) 在等宽字体里没有，会显示成豆腐块，所以两个状态都用 ♥，
+        # 靠亮度区分：未收藏暗、已收藏亮
+        widgets.text_btn(buf, f, 3, 139, "♥ 已收藏" if liked else "♥ 收藏",
                          hot=fav_hot,
                          inten="B" if liked else "F")
         if fav_hot:
@@ -248,37 +254,43 @@ class PlayerPage(Page):
             f.put(buf, 23, 113, "无歌词", "F")
             return
         pos = p.position() + app.lyric_offset
-        cur_i, rows = app.lyrics.window(pos, back=1, fwd=1)
+        cur_i, rows = app.lyrics.window(pos, back=1, fwd=2)
         f.put(buf, 21, 140, f"{max(0, cur_i) + 1}/{len(app.lyrics.lines)}", "F")
         f.put(buf, 21, 122, "逐字" if app.lyrics.words else "整句", "F")
         if abs(app.lyric_offset) > 0.01:
             f.put(buf, 21, 128, f"偏移 {app.lyric_offset:+.1f}s", "M")
 
-        out_row = 23
+        cols = self.LYRIC_COLS
+        r = 23
         for li, text, ts, tr in rows:
             on = (li == cur_i)
-            f.put(buf, out_row, 111, "▸" if on else " ", "B")
+            f.put(buf, r, 111, "▸" if on else " ", "B" if on else "F")
             if on:
-                n = app.lyrics.sung_count(ts, pos)
-                if n >= 0 and len(text) > 1:
-                    # 逐字：唱过的亮，没唱到的暗，形成卡拉 OK 效果
+                # 当前行：按可用宽度折行（最多两行），逐字高亮跟着走
+                lines = self.wrap(text, cols, max_rows=2)
+                sung = app.lyrics.sung_count(ts, pos)
+                idx = 0
+                for line in lines:
                     cu = 113
-                    for k, ch in enumerate(text[:20]):
-                        if cu >= 155:
-                            break
-                        f.put(buf, out_row, cu, ch, "B" if k < n else "F")
+                    for ch in line:
+                        if sung >= 0:
+                            f.put(buf, r, cu, ch, "B" if idx < sung else "F")
+                        else:
+                            f.put(buf, r, cu, ch, "B")
                         cu += 2 if is_wide(ch) else 1
-                else:
-                    f.put(buf, out_row, 113, text[:20], "B")
+                        idx += 1
+                    r += 1
+                    if r > 30:
+                        break
+                if tr and r <= 30:
+                    f.put(buf, r, 113, self.fit(tr, cols), "F")
+                    r += 1
             else:
-                f.put(buf, out_row, 113, text[:20],
+                f.put(buf, r, 113, self.fit(text, cols),
                       "M" if abs(li - cur_i) <= 1 else "F")
-            if on and tr:
-                # 翻译小字跟在当前行下面
-                f.put(buf, out_row + 1, 113, tr[:20], "F")
-                out_row += 3
-            else:
-                out_row += 2
+                r += 1
+            if r > 30:
+                break
 
     # ---------------- 均衡器 ----------------
     def _eq_hit(self, mx, my):
@@ -480,13 +492,14 @@ class PlayerPage(Page):
         sg = app.song or {}
         q = app.queue
         f.put(buf, 34, 2, "来源", "F")
-        f.put(buf, 34, 7, (sg.get("name") or "-")[:16], "M")
+        f.put(buf, 34, 7, self.fit(sg.get("name") or "-", 18), "M")
         f.put(buf, 34, 26, "44.1K / 16BIT / 立体声", "F")
         if q is not None:
             nxt = q.peek(1)
             if nxt is not None and 0 <= nxt < len(q.songs):
                 f.put(buf, 34, 52, "下一首", "F")
-                f.put(buf, 34, 59, q.songs[nxt]["name"][:14], "M")
+                # 歌名可能很长：给固定窗口，超出就滚动
+                self.marquee(buf, 34, 59, q.songs[nxt]["name"], 31, "M", speed=5.0)
             f.put(buf, 34, 92, f"循环 {q.loop_label()} · 随机 " + ("开" if q.shuffle else "关"), "F")
             sl = app.sleep_left()
             if sl:
@@ -620,6 +633,11 @@ class PlayerPage(Page):
         if self._in_rect(mx, my, WV_RECT):
             self.wv.mode = "follow" if self.wv.mode == "overview" else "overview"
             return True
+        if self._in_rect(mx, my, FAV_RECT):
+            # 顶栏的「♥ 收藏」——以前只有键 F 能收藏，鼠标点没反应
+            app.log_like((app.song or {}).get("id"), None, "btn-hit")
+            app.toggle_like(app.song)
+            return True
         tb = widgets.tape_button_hit(mx, my)
         if tb is not None:
             if tb == 0:
@@ -662,8 +680,17 @@ class PlayerPage(Page):
         elif self.cass[0]:
             span = float(CASS[1] - CASS[0])
             delta = (mx - self.cass[1]) / span * p.duration() * 1.5
-            if abs(mx - self.cass[1]) > 6:
+            if abs(mx - self.cass[1]) > 6 and not self.cass[3]:
                 self.cass[3] = True
+                # 真拖起来了才响（点一下只是暂停，不出声）
+                p.set_mute(True)       # 音乐静音，不然会听到快速刷音频的怪声
+                p.set_tape_fx(True, 1.0)
+                self._cass_mx = mx
+            if self.cass[3]:
+                # 拖动速度决定音调：拖得越快越"尖"
+                sp = abs(mx - getattr(self, "_cass_mx", mx))
+                self._cass_mx = mx
+                p.set_tape_fx(True, 1.0 + min(1.6, sp / 28.0))
             before = p.position()
             p.seek(max(0.0, min(p.duration(), self.cass[2] + delta)))
             self.phase += (p.position() - before) * 1.6
@@ -672,6 +699,9 @@ class PlayerPage(Page):
         self.eq_drag = None
         if self.cass[0] and not self.cass[3]:
             self.app.player.toggle()
+        if self.cass[3]:
+            self.app.player.set_tape_fx(False)
+            self.app.player.set_mute(False)
         self.cass[0] = False
         self.scrub[0] = False
         self.drag = None

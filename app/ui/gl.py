@@ -129,6 +129,7 @@ class GLWindow:
         pygame.display.set_caption(title)
         self.title = title
         self.small = False        # False=铺满屏幕  True=小窗
+        self.small_size = (1280, 800)   # 小窗尺寸（可拖边改，会记住）
         self.win_w, self.win_h = IW, IH
         self.scale = 1.0
         self.off_x = 0.0
@@ -172,53 +173,167 @@ class GLWindow:
             pass
         return IW, IH
 
-    def _size_for_mode(self):
-        dw, dh = self.desk_w, self.desk_h
-        scale = 0.5 if self.small else min(dw / float(IW), dh / float(IH))
-        force = os.environ.get("RADIO_WINSCALE")
-        if force:
-            try:
-                scale = float(force)
-            except ValueError:
-                pass
-        scale = max(0.25, min(2.0, scale))
-        w = max(320, int(round(IW * scale)))
-        h = max(200, int(round(IH * scale)))
-        if not self.small and not force:
-            # 比屏幕小 2px：正好铺满时 DWM 会让这个窗口走 direct-flip，
-            # 那样第三方截屏工具（BitBlt）抓到的是黑屏或残影，用户没法截图报错
-            w = min(w, dw - 2)
-            h = min(h, dh - 2)
-        return w, h
+    def _monitor_rect(self):
+        """当前窗口所在显示器的矩形 (left, top, w, h)；换到副屏也能算对"""
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            u = ctypes.windll.user32
+            hwnd = pygame.display.get_wm_info().get("window")
+            if hwnd:
+                mon = u.MonitorFromWindow(hwnd, 2)      # MONITOR_DEFAULTTONEAREST
+            else:
+                mon = u.MonitorFromPoint(wt.POINT(0, 0), 1)   # MONITOR_DEFAULTTOPRIMARY
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wt.DWORD),
+                            ("rcMonitor", wt.RECT),
+                            ("rcWork", wt.RECT),
+                            ("dwFlags", wt.DWORD)]
+
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if mon and u.GetMonitorInfoW(mon, ctypes.byref(mi)):
+                r = mi.rcMonitor
+                return (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        except Exception:
+            pass
+        return (0, 0, self.desk_w, self.desk_h)
+
+    def _flags(self):
+        f = pygame.OPENGL | pygame.DOUBLEBUF | pygame.NOFRAME
+        if self.small:
+            f |= pygame.RESIZABLE
+        return f
+
+    def _size_for_mode(self, mon=None):
+        ml, mt, mw, mh = mon or self._monitor_rect()
+        if self.small:
+            force = os.environ.get("RADIO_WINSCALE")
+            if force:
+                try:
+                    s = max(0.25, min(2.0, float(force)))
+                    return (max(320, int(round(IW * s))),
+                            max(200, int(round(IH * s))))
+                except ValueError:
+                    pass
+            # 小窗尺寸记住上次的，但不能超出显示器
+            w, h = self.small_size
+            return (min(w, max(320, mw - 40)), min(h, max(200, mh - 40)))
+        # 铺满 = 比显示器大 1px 并向外偏移 1px（贴边、露出屏幕外的部分看不见）。
+        # 为什么这样：窗口尺寸和屏幕完全一致时，DWM 会把这一帧交给显卡直出
+        # （direct-flip），输入法候选窗和第三方截屏都会被它挡在后面看不见；
+        # 而窗口小 2px 又会在边缘露出桌面。比屏幕大一点点两个问题都没有。
+        return (mw + 2, mh + 2)
 
     def _open_window(self):
-        dw, dh = self._desktop_size()
-        self.desk_w, self.desk_h = dw, dh
-        w, h = self._size_for_mode()
-        x = max(0, (dw - w) // 2)
-        y = max(0, (dh - h) // 2)
+        self.desk_w, self.desk_h = self._desktop_size()
+        mon = self._monitor_rect()
+        w, h = self._size_for_mode(mon)
+        x, y = self._place(mon, w, h)
         os.environ["SDL_VIDEO_WINDOW_POS"] = f"{x},{y}"
-        pygame.display.set_mode(
-            (w, h), pygame.OPENGL | pygame.DOUBLEBUF | pygame.NOFRAME)
+        pygame.display.set_mode((w, h), self._flags())
         self.win_w, self.win_h = pygame.display.get_surface().get_size()
         self._rescale()
 
-    def _resize_window(self, w, h):
-        """改尺寸最可靠的办法是重建窗口：SDL 对已存在的 GL 窗口不认 set_mode，
-        外部 SetWindowPos 后它的 swap 也会错位，还不如重来一遍（只发生在按 F11 时）"""
-        x = max(0, (self.desk_w - w) // 2)
-        y = max(0, (self.desk_h - h) // 2)
+    def _place(self, mon, w, h):
+        """铺满时向外偏 1px（多余部分在屏幕外），小窗居中"""
+        ml, mt, mw, mh = mon
+        if not self.small:
+            return ml - 1, mt - 1
+        return ml + max(0, (mw - w) // 2), mt + max(0, (mh - h) // 2)
+
+    def _resize_window(self, w, h, mon=None):
+        """改尺寸最可靠的办法是重建窗口：外部 SetWindowPos 只改外壳，
+        SDL 的 GL 画布不会跟着变（会留下错位的残影）"""
+        ml, mt, mw, mh = mon or self._monitor_rect()
+        x, y = self._place(mon or (ml, mt, mw, mh), w, h)
         try:
             pygame.display.quit()
             pygame.init()
             pygame.display.set_caption(self.title)
             os.environ["SDL_VIDEO_WINDOW_POS"] = f"{x},{y}"
-            pygame.display.set_mode(
-                (w, h), pygame.OPENGL | pygame.DOUBLEBUF | pygame.NOFRAME)
+            pygame.display.set_mode((w, h), self._flags())
             self.win_w, self.win_h = pygame.display.get_surface().get_size()
             self._init_gl()
         except Exception:
             self.win_w, self.win_h = w, h
+        self._sdl = False          # 窗口重建过，SDL 指针要重新找
+        self._rescale()
+
+    def resize_to(self, w, h):
+        """拖动改尺寸时用。
+
+        pygame 的 set_mode 对已存在的窗口不生效（尺寸不变），而外部
+        SetWindowPos 只改外壳、不动 GL 画布（画面会错位留残影）。
+        所以直接调 SDL_SetWindowSize：SDL 会正确处理 WM_SIZE 和画布。
+        """
+        w, h = max(320, int(w)), max(200, int(h))
+        if (w, h) == (self.win_w, self.win_h):
+            return
+        lib, win = self._sdl_window()
+        if lib is not None and win:
+            try:
+                lib.SDL_SetWindowSize(win, w, h)
+            except Exception:
+                pass
+        self.set_size(w, h)
+
+    def _sdl_window(self):
+        """取 SDL2 库句柄和当前窗口指针（缓存）"""
+        if getattr(self, "_sdl", False):
+            return getattr(self, "_sdl_lib", None), getattr(self, "_sdl_win", None)
+        self._sdl = True
+        self._sdl_lib = None
+        self._sdl_win = None
+        try:
+            import ctypes
+            import os as _os
+            import pygame as _pg
+            path = _os.path.join(_os.path.dirname(_pg.__file__), "SDL2.dll")
+            lib = ctypes.CDLL(path)
+            lib.SDL_GetWindowFromID.restype = ctypes.c_void_p
+            lib.SDL_GetWindowFromID.argtypes = [ctypes.c_uint32]
+            lib.SDL_SetWindowSize.argtypes = [ctypes.c_void_p,
+                                              ctypes.c_int, ctypes.c_int]
+            self._sdl_lib = lib
+        except Exception:
+            return None, None
+        return self._sdl_lib, self._find_sdl_win()
+
+    def _find_sdl_win(self):
+        """SDL 窗口 id 每次重建都会变，扫一遍取最新的那个"""
+        lib = getattr(self, "_sdl_lib", None)
+        if lib is None:
+            return None
+        best = None
+        for wid in range(1, 33):
+            try:
+                p = lib.SDL_GetWindowFromID(wid)
+            except Exception:
+                continue
+            if p:
+                best = p
+        self._sdl_win = best
+        return best
+
+    def sync_size(self):
+        """从 SDL 读回真实窗口尺寸（系统改了大小之后调）"""
+        try:
+            surf = pygame.display.get_surface()
+            if surf is not None:
+                self.win_w, self.win_h = surf.get_size()
+        except Exception:
+            pass
+        if self.small:
+            self.small_size = (self.win_w, self.win_h)
+        self._rescale()
+
+    def set_size(self, w, h):
+        """按已知尺寸同步（自己 SetWindowPos 之后用，比读 SDL 稳）"""
+        self.win_w, self.win_h = max(320, int(w)), max(200, int(h))
+        if self.small:
+            self.small_size = (self.win_w, self.win_h)
         self._rescale()
 
     def _rescale(self):
@@ -248,10 +363,11 @@ class GLWindow:
             pass
 
     def toggle_window(self):
-        """F11：铺满屏幕 ↔ 小窗（都是无边框普通窗口，不碰系统全屏）"""
+        """F11 / 右上角 [□]：铺满屏幕 ↔ 小窗（都是无边框普通窗口，不碰系统全屏）"""
+        mon = self._monitor_rect()      # 先记下当前在哪个屏（重建窗口后 hwnd 会变）
         self.small = not self.small
-        w, h = self._size_for_mode()
-        self._resize_window(w, h)
+        w, h = self._size_for_mode(mon)
+        self._resize_window(w, h, mon)
         self._paint_black()
         self._raise_window()
         return "小窗" if self.small else "铺满"

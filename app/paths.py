@@ -35,7 +35,7 @@ CACHE_INDEX = os.path.join(CACHE, "index.json")
 
 # 更新检查地址（填 GitHub 的 releases/latest API 就会在启动时提示新版本）
 # 例：https://api.github.com/repos/用户名/terminal-radio/releases/latest
-UPDATE_URL = ""
+UPDATE_URL = "https://api.github.com/repos/Lang1073/terminal-radio/releases/latest"
 
 # 网易云接口依赖的 node
 NODE_CANDIDATES = (

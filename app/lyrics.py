@@ -97,13 +97,28 @@ class Lyrics:
         self.trans = parse_trans(tlyric)
         yrc_lines, yrc_words = parse_yrc(yrc)
         if yrc_lines:
-            self.lines = yrc_lines
-            self.words = yrc_words
-            self.source = "yrc"
+            lines, self.words, self.source = yrc_lines, yrc_words, "yrc"
         else:
-            self.lines = [(t, b) for t, b in parse_lrc(lrc)]
-            self.words = {}
-            self.source = "lrc"
+            lines, self.words, self.source = parse_lrc(lrc), {}, "lrc"
+        self.lines = self._merge_translation(lines)
+
+    def _merge_translation(self, lines):
+        """把「同一时间戳的第二行」当译文收进 self.trans，别再算成下一句
+
+        有些歌的 lrc 直接把译文混在正文里：
+            [00:12.00]原文
+            [00:12.00]译文
+        以前两行都会进 lines，界面上就变成「译文 = 下一句歌词」。
+        """
+        out = []
+        for ts, body in lines:
+            if out and abs(out[-1][0] - ts) < 0.05:
+                key = round(out[-1][0], 2)
+                if key not in self.trans:
+                    self.trans[key] = body
+                continue
+            out.append((ts, body))
+        return out
 
     def load_sidecar(self, path):
         """本地歌曲：读同名 .lrc 文件；可选 .yrc"""

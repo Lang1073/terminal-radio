@@ -375,53 +375,13 @@ class HomePage(Page):
 
     # ---------------- 搜索框 ----------------
     def _ime_focus(self):
-        """聚焦搜索框：打开输入法，并把输入法候选窗挪到搜索框下面
+        """聚焦搜索框：打开输入法并把候选窗挪到框下面（实现在 Page.ime_focus）"""
+        self.ime_focus(SEARCH_BOX)
 
-        SDL 只负责把输入法挂到窗口上，候选窗位置默认在窗口左上角附近，
-        看着就像"没弹出输入法"。这里直接调 IMM32 把它摆到搜索框下方。
-        """
-        app = self.app
-        app.set_ime(True)
-        try:
-            import ctypes
-            import ctypes.wintypes as wt
-            import pygame
-            hwnd = pygame.display.get_wm_info()["window"]
-            imm = ctypes.windll.imm32
-            himc = imm.ImmGetContext(hwnd)
-            if not himc:
-                return
-
-            class POINT(ctypes.Structure):
-                _fields_ = [("x", wt.LONG), ("y", wt.LONG)]
-
-            class COMP(ctypes.Structure):
-                _fields_ = [("dwStyle", wt.DWORD), ("ptCurrentPos", POINT),
-                            ("rcArea", wt.RECT)]
-
-            class CAND(ctypes.Structure):
-                _fields_ = [("dwIndex", wt.DWORD), ("dwStyle", wt.DWORD),
-                            ("ptCurrentPos", POINT), ("rcArea", wt.RECT)]
-
-            r0, c0, r1, c1 = SEARCH_BOX
-            # 候选窗要的是「窗口像素」，不是虚拟画布像素
-            win = app.win
-            px = int(win.off_x + (c0 + 7) * CW * win.scale)
-            py = int(win.off_y + ((r1 + 1) * CH + 4) * win.scale)
-
-            comp = COMP()
-            comp.dwStyle = 0x0002                    # CFS_POINT
-            comp.ptCurrentPos.x, comp.ptCurrentPos.y = px, py
-            imm.ImmSetCompositionWindow(himc, ctypes.byref(comp))
-
-            cand = CAND()
-            cand.dwIndex = 0
-            cand.dwStyle = 0x0001                    # CFS_CANDIDATEPOS
-            cand.ptCurrentPos.x, cand.ptCurrentPos.y = px, py
-            imm.ImmSetCandidateWindow(himc, ctypes.byref(cand))
-            imm.ImmReleaseContext(hwnd, himc)
-        except Exception:
-            pass
+    def on_window_change(self):
+        """切了铺满/小窗之后窗口是新的，输入法要重新挂上"""
+        if self.search_focus:
+            self._ime_focus()
 
     def _draw_search(self, buf, f, dt):
         r0, c0, r1, c1 = SEARCH_BOX
@@ -546,28 +506,56 @@ class HomePage(Page):
         app.go("rack", source="radar")
 
     def _open_heart(self):
+        """心动模式：先挑一首当种子。
+
+        候选池 = **我喜欢的音乐**（不再用每日推荐）。
+        也不复用 app.tracks —— 那可能是上一次搜索的结果，会让用户莫名其妙
+        进到搜过的列表里。
+        """
         app = self.app
-        # 先挑一首当种子：有当前列表就用当前列表，否则拉每日推荐
-        if app.tracks:
-            app.go("list", pick=True)
+        if app.busy:
             return
-        app.busy = "准备候选歌曲…"
+        app.busy = "读取我喜欢的音乐…"
 
         def worker():
+            songs, pid = [], None
             try:
-                from ..ncm import daily
-                songs = daily()
-                if not songs:
-                    app.notify("取不到候选歌曲", 3)
-                    return
-                app.tracks = songs
-                app.track_name = "选一首当种子"
-                app.playlist_id = None
-                app.post(lambda: app.go("list", pick=True))
+                from ..ncm import playlists, tracks
+                from ..ncm import status as ncm_status
+                st = app.login_status or {}
+                if not st.get("userId"):
+                    st = ncm_status()
+                    app.login_status = st
+                uid = st.get("userId", 0)
+                if uid:
+                    for p in playlists(uid):
+                        if "喜欢的音乐" in (p.get("name") or ""):
+                            pid = p.get("id")
+                            break
+                    if pid:
+                        songs = tracks(pid)
             except Exception:
                 app.log_exc()
-            finally:
+
+            if not songs:
+                app.notify("我喜欢的音乐是空的，先收藏几首吧", 3)
                 app.busy = None
+                return
+
+            # 歌单顺序一般是最新加的在前，取前面这些当候选，用户认得
+            pool = songs[:60]
+
+            def done():
+                app.tracks = pool
+                app.track_name = "选一首当种子（喜欢）"
+                app.playlist_id = pid
+                app.liked_pid = pid
+                app.search_kw = ""
+                app.search_artists = []
+                app.go("list", pick=True)
+
+            app.post(done)
+            app.busy = None
 
         threading.Thread(target=worker, daemon=True).start()
 
