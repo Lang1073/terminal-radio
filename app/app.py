@@ -25,7 +25,7 @@ from .ui.frame import Frame
 from .ui.gl import GLWindow, events
 
 BUSY_ROW = 4
-APP_VERSION = "1.0"
+APP_VERSION = "1.0.2"
 # 右上角三个按钮：最小化 / 窗口化 / 退出，等宽等距排成一排（每个 5 字符格，间隔 2 格）
 WIN_BTNS = (
     ((140 * CW, 1 * CH, 145 * CW, 2 * CH), 140, "[ — ]"),
@@ -768,6 +768,15 @@ class App:
         self.set_ime(False)             # 默认关输入法；只有搜索框会临时打开
         if not os.environ.get("RADIO_NO_MEDIA"):
             self._start_media_keys()
+        self._remote = None
+        if not os.environ.get("RADIO_NO_REMOTE"):
+            try:
+                from .remote import RemoteBridge
+                self._remote = RemoteBridge(self)
+                self._remote.start()
+            except Exception:
+                self._remote = None
+                self.log_exc()
         self.check_update()
         if not self.stack:
             self.go("boot")

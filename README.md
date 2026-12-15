@@ -65,7 +65,7 @@
 
 ## 下载
 
-- **直接下载**：[terminal-radio-v1.0.1.zip](https://github.com/Lang1073/terminal-radio/releases/latest/download/terminal-radio-v1.0.1.zip)（78 MB）
+- **直接下载**：[terminal-radio-v1.0.2.zip](https://github.com/Lang1073/terminal-radio/releases/latest/download/terminal-radio-v1.0.2.zip)（78 MB）
 - 或到 [Releases](../../releases) 页面挑版本
 
 解压后双击 `终端电台.exe`。
@@ -86,6 +86,18 @@
 | 播放页 | 空格暂停 · `←→` 切歌 · `B` 波形 · `E` 均衡器 · `Q` 队列 · `R` 随机 · `L` 循环 · `T` 睡眠 · `F` 收藏 · `[` `]` 歌词偏移 |
 | 本地/离线 | 回车进入或播放 · `P` 播放整目录 · `R` 刷新 · `+` `-` 调缓存上限 |
 | 全局 | `ESC` 返回 · `F2` 截图 · `F3` 诊断 · `F11` 铺满/小窗 |
+
+## 本地接口（给「终端面板」用）
+
+程序运行时会监听 `http://127.0.0.1:8767`，给别的程序读播放状态、控制播放（目前是「终端面板」在用，不用装，没开也不影响听歌）：
+
+| 接口 | 说明 |
+|---|---|
+| `GET /status` | 当前曲目（`song.name/artist/id/dur`）、`playing`、`position`、`duration`、`lyric`（当前歌词行）、`liked`、`liked_known`、`has_song` |
+| `POST /ctl` | JSON `{"action":"toggle"|"next"|"prev"|"like"}`，返回 `{"ok":true}` 或 `{"ok":false,"msg":"..."}` |
+| `GET /ping` | `{"ok":true,"app":"terminal-radio"}` |
+
+只监听 127.0.0.1；环境变量 `RADIO_REMOTE_PORT` 可换端口，`RADIO_NO_REMOTE=1` 可关掉。
 
 ## 它是怎么做出来的
 

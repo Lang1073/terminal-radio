@@ -219,7 +219,7 @@ const out = (o) => { process.stdout.write(JSON.stringify(o) + '\n'); };
     } else if (cmd === 'like') {
       // a1=歌曲ID a2=1 收藏 / 0 取消
       const r = await ncm.like({
-        id: a1, like: String(a2) === '1', cookie, timestamp: Date.now(),
+        id: a1, like: String(a2) === '1' ? 'true' : 'false', cookie, timestamp: Date.now(),
       });
       out({ ok: Number(r.body.code) === 200, code: r.body.code });
 
