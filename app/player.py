@@ -2,6 +2,7 @@
 """音频播放引擎：下载 → 解码 → sounddevice 输出，支持暂停/跳转/音量"""
 import os
 import threading
+import time
 import urllib.request
 
 import numpy as np
@@ -37,6 +38,8 @@ class Player:
         self.playing = False
         self.volume = 0.8
         self.stream = None
+        self._dev = None          # 当前流打开时用的输出设备编号
+        self._cb_time = 0.0       # 最近一次音频回调的时间
         self.lock = threading.Lock()
         self.on_finish = None
         # 可视化用的环形缓冲：回调把输出块写进来，渲染线程读
@@ -194,6 +197,15 @@ class Player:
             self.eq.reset()
         self._open()
 
+    @staticmethod
+    def _out_device():
+        """当前系统默认输出设备的编号；取不到返回 None"""
+        try:
+            d = sd.query_devices(kind="output")
+            return d.get("index") if isinstance(d, dict) else None
+        except Exception:
+            return None
+
     def _open(self):
         if self.stream is not None:
             try:
@@ -204,15 +216,36 @@ class Player:
             self.stream = None
         if self.buf is None:
             return
+        dev = self._out_device()
         self.stream = sd.OutputStream(
             samplerate=self.sr, channels=2, dtype="float32",
-            blocksize=1024, callback=self._cb,
+            blocksize=1024, callback=self._cb, device=dev,
         )
+        self._dev = dev
+        self._cb_time = time.monotonic()
         self.stream.start()
+
+    def ensure_stream(self):
+        """输出设备换了（拔插耳机）或流已经停了 → 按当前默认设备重开"""
+        if self.buf is None:
+            return False
+        cur = self._out_device()
+        dead = (self.stream is None or not self.stream.active
+                or time.monotonic() - self._cb_time > 1.0)
+        moved = cur is not None and cur != self._dev
+        if not dead and not moved:
+            return True
+        try:
+            self._open()
+            return self.stream is not None and self.stream.active
+        except Exception:
+            self.stream = None
+            return False
 
     # ---------- 回调 ----------
     def _cb(self, outdata, frames, time_info, status):
         with self.lock:
+            self._cb_time = time.monotonic()
             outdata[:] = 0
             finished = False
             if self.playing and self.buf is not None and not self._mute:
@@ -267,10 +300,13 @@ class Player:
 
     # ---------- 控制 ----------
     def play(self):
+        if self.buf is not None and not self.ensure_stream():
+            return False
         with self.lock:
             if self.buf is not None and self.pos >= len(self.buf) - 1:
                 self.pos = 0
             self.playing = True
+        return True
 
     def pause(self):
         with self.lock:
