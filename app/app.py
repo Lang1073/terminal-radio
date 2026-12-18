@@ -25,7 +25,7 @@ from .ui.frame import Frame
 from .ui.gl import GLWindow, events
 
 BUSY_ROW = 4
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 # 右上角三个按钮：最小化 / 窗口化 / 退出，等宽等距排成一排（每个 5 字符格，间隔 2 格）
 WIN_BTNS = (
     ((140 * CW, 1 * CH, 145 * CW, 2 * CH), 140, "[ — ]"),

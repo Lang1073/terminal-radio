@@ -305,7 +305,7 @@ class BootPage(Page):
 
         # 底部版本（带构建时间，方便确认跑的是不是最新版）
         from ..paths import build_stamp
-        ver = f"v1.0.2 · 构建 {build_stamp()} · 一个能听的终端"
+        ver = f"v1.0.3 · 构建 {build_stamp()} · 一个能听的终端"
         f.put(buf, H - 3, (W - f.text_width(ver)) // 2, ver, "F")
 
         # 自检结果

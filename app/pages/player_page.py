@@ -529,7 +529,7 @@ class PlayerPage(Page):
         f.put(self._scratch, 48, 40, "解码 FLAC", "B")
         if app.queue is not None:
             f.put(self._scratch, 48, 56, f"曲目 {app.queue.pos + 1}/{len(app.queue)}", "B")
-        f.put(self._scratch, 48, 116, "终端电台 v1.0.2", "B")
+        f.put(self._scratch, 48, 116, "终端电台 v1.0.3", "B")
         m = self._scratch[y0:y1, :] > 0
         sub = buf[y0:y1, :]
         sub[m] = 0

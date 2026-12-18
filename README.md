@@ -65,7 +65,7 @@
 
 ## 下载
 
-- **直接下载**：[terminal-radio-v1.0.2.zip](https://github.com/Lang1073/terminal-radio/releases/latest/download/terminal-radio-v1.0.2.zip)（78 MB）
+- **直接下载**：[terminal-radio-v1.0.3.zip](https://github.com/Lang1073/terminal-radio/releases/latest/download/terminal-radio-v1.0.3.zip)（78 MB）
 - 或到 [Releases](../../releases) 页面挑版本
 
 解压后双击 `终端电台.exe`。
